@@ -1,0 +1,109 @@
+name: Scheduled QE Regression (SchedPay)
+
+on:
+  schedule:
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+    inputs:
+      application:
+        description: "Application ID in QE catalog"
+        required: false
+        default: "policy-servicing"
+        type: string
+      environment:
+        description: "Target environment profile"
+        required: false
+        default: "target"
+        type: string
+      test_pack:
+        description: "Test pack (smoke | sanity | regression)"
+        required: false
+        default: "regression"
+        type: choice
+        options:
+          - regression
+          - sanity
+          - smoke
+
+jobs:
+  run-schedpay-suite:
+    name: Run SchedPay API, UI & Coverage Suite
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies & Playwright Chromium
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          playwright install chromium
+      - name: Run pytest with coverage
+        run: pytest --cov=app --cov-report=term-missing --cov-report=xml -v
+
+  trigger-qe-platform:
+    name: Dispatch Standardized Scheduled Event to QE Platform
+    needs: run-schedpay-suite
+    runs-on: ubuntu-latest
+    if: ${{ always() }}
+    steps:
+      - name: Post standardized scheduled event to /triggers/scheduled
+        env:
+          QE_API_URL: ${{ secrets.QE_API_URL }}
+          QE_API_KEY: ${{ secrets.QE_API_KEY }}
+          QE_APP: ${{ github.event.inputs.application || 'policy-servicing' }}
+          QE_ENV: ${{ github.event.inputs.environment || 'target' }}
+          QE_TEST_PACK: ${{ github.event.inputs.test_pack || 'regression' }}
+          GITHUB_RUN_ID_VAL: ${{ github.run_id }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+          import urllib.error
+          import urllib.request
+          from datetime import datetime, timezone
+
+          api_url = os.environ.get("QE_API_URL", "").strip().rstrip("/")
+          api_key = os.environ.get("QE_API_KEY", "").strip()
+          if not api_url or not api_key:
+              print("Skipping remote QE API dispatch: QE_API_URL or QE_API_KEY secret not set.")
+              sys.exit(0)
+
+          app = os.environ.get("QE_APP", "policy-servicing").strip()
+          env_name = os.environ.get("QE_ENV", "target").strip()
+          test_pack = os.environ.get("QE_TEST_PACK", "regression").strip()
+          run_id = os.environ.get("GITHUB_RUN_ID_VAL", "").strip()
+          ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+          payload = {
+              "version": "0",
+              "id": f"github-sched-{run_id}" if run_id else f"github-sched-{app}-{ts}",
+              "detail-type": "Scheduled Event",
+              "source": "aws.events",
+              "account": "000000000000",
+              "time": ts,
+              "region": "us-east-1",
+              "resources": [f"arn:aws:events:us-east-1:000000000000:rule/github-scheduled-{app}"],
+              "detail": {
+                  "application": app,
+                  "environment": env_name,
+                  "schedule": "0 2 * * *",
+                  "test_pack": test_pack,
+                  "pipeline_id": run_id,
+              },
+          }
+          req = urllib.request.Request(
+              f"{api_url}/triggers/scheduled",
+              data=json.dumps(payload).encode("utf-8"),
+              headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
+              method="POST",
+          )
+          try:
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  print(f"QE intake accepted ({resp.status}): {resp.read().decode('utf-8')}")
+          except (urllib.error.HTTPError, urllib.error.URLError) as exc:
+              print(f"ERROR: QE intake dispatch failed: {exc}", file=sys.stderr)
+              sys.exit(1)
+          PY
